@@ -392,7 +392,7 @@ void speak_vietnamese(const char *text)
         .url           = url,
         .event_handler = http_event_handler,
         .buffer_size   = HTTP_BUF_SIZE,
-        .timeout_ms    = 15000,
+        .timeout_ms    = 2000,
         .user_agent    = "Mozilla/5.0",
     };
     esp_http_client_handle_t client = esp_http_client_init(&config);

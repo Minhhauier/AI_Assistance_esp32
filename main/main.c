@@ -12,6 +12,7 @@
 #include "config_parameter.h"
 #include "mic_stt_local.h"
 #include "ai_cloud.h"
+#include "mqtt_wifi.h"
 
 static const char *TAG = "main";
 
@@ -37,7 +38,8 @@ void app_main(void)
     printf("wifi đã được khởi tạo.\n");
     i2s_init();
     vTaskDelay(pdMS_TO_TICKS(3000));
-
+    //  mqtt_start();
+    vTaskDelay(pdMS_TO_TICKS(3000));
     // ===== Initialize Gemini AI Cloud =====
     const ai_cloud_config_t ai_config = {
         .api_key = GEMINI_API_KEY,
@@ -53,7 +55,7 @@ void app_main(void)
 
     xTaskCreate(speaker_task, "test_audio_task", 1024*24, NULL, 5, NULL);
     xTaskCreate(mic_task, "mic_task", 1024*24, NULL, 5, NULL);
-    
+    mqtt_publish_control(201, 1, 0);
     while (1)
     {
         vTaskDelay(pdMS_TO_TICKS(1000));

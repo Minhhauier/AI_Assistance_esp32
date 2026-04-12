@@ -5,5 +5,7 @@ idf_component_register(SRCS "mic_stt_local.c"
                         esp_websocket_client
                         esp_driver_i2s
                         speaker
-                        ai_cloud)
+                        ai_cloud
+                        
+                        mqtt_wifi)
                     

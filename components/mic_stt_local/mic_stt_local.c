@@ -12,12 +12,13 @@
 
 #include "speaker.h"
 #include "ai_cloud.h"
+#include "mqtt_wifi.h"
 // ================= CONFIG =================
-#define WS_URL           "ws://10.98.197.28:8000/ws/transcribe"
+#define WS_URL           "ws://10.51.201.28:8000/ws/transcribe"
 
 #define SAMPLE_RATE      16000
-#define VAD_CHUNK        512
-#define VAD_THRESHOLD    500
+#define VAD_CHUNK        1024
+#define VAD_THRESHOLD    700 // Cần thử nghiệm để tìm ngưỡng phù hợp, giá trị này chỉ mang tính tham khảo
 #define VAD_SILENCE_MS   1500
 #define VAD_SILENCE_CHUNKS (VAD_SILENCE_MS * SAMPLE_RATE / 1000 / VAD_CHUNK)
 #define VAD_PRE_ROLL     20
@@ -340,6 +341,19 @@ static void handle_stt_result(void)
     json_unescape_inplace(p);
 
     ESP_LOGI(TAG, ">>> STT: %s", p);
+    // if (strstr(p, "bật đèn")) {
+    //     mqtt_publish_control(201, 2, 1); // Gửi lệnh điều khiển đèn qua MQTT
+    // }
+    // else if (strstr(p, "tắt đèn")) {
+    //     mqtt_publish_control(201, 2, 0); // Gửi lệnh điều khiển đèn qua MQTT
+    // }
+    // else if (strstr(p, "bật quạt")) {
+    //     mqtt_publish_control(201, 1, 1); // Gửi lệnh điều khiển quạt qua MQTT
+    // }
+    // else if (strstr(p, "tắt quạt")) {
+    //     mqtt_publish_control(201, 1, 0); // Gửi lệnh điều khiển quạt qua MQTT
+    // }
+    
     speak_vietnamese(p);
     // if(unknown_question){
     //     learning_new_response(p);
@@ -424,7 +438,142 @@ static void send_via_ws(int num_samples)
         ESP_LOGW(TAG, "Timeout chờ STT response (30s)");
     }
 }
+static void stream_with_vad(void)
+{
+    static int16_t pre_roll_buf[VAD_PRE_ROLL][VAD_CHUNK];
+    int   pre_roll_idx = 0;
+    int16_t chunk[VAD_CHUNK];
+    int32_t raw;
+    size_t  bytes_read;
 
+    bool voice_started  = false;
+    int  silence_count  = 0;
+    int  total_samples  = 0;
+    bool ws_sending     = false;   // đã bắt đầu gửi chưa
+
+    ESP_LOGI(TAG, "Chờ giọng nói (streaming)...");
+
+    // Xóa response bit cũ
+    xEventGroupClearBits(ws_evt_grp, WS_RESPONSE_BIT);
+
+    while (1) {
+        // --- Đọc 1 chunk từ I2S ---
+        for (int i = 0; i < VAD_CHUNK; i++) {
+            esp_err_t ret;
+            do {
+                ret = i2s_channel_read(rx_handle, &raw, sizeof(raw),
+                                       &bytes_read, portMAX_DELAY);
+            } while (ret != ESP_OK || bytes_read != sizeof(raw));
+            chunk[i] = (int16_t)(raw >> 14) * 2;
+        }
+
+        float rms = calc_rms(chunk, VAD_CHUNK);
+
+        if (!voice_started) {
+            // --- Chưa có giọng: lưu pre-roll ---
+            memcpy(pre_roll_buf[pre_roll_idx], chunk, VAD_CHUNK * sizeof(int16_t));
+            pre_roll_idx = (pre_roll_idx + 1) % VAD_PRE_ROLL;
+
+            if (rms > VAD_THRESHOLD) {
+                // Kiểm tra WS còn kết nối không
+                EventBits_t bits = xEventGroupGetBits(ws_evt_grp);
+                if (!(bits & WS_CONNECTED_BIT)) {
+                    ESP_LOGW(TAG, "WS chưa kết nối, bỏ qua");
+                    return;
+                }
+
+                ESP_LOGI(TAG, "Phát hiện giọng! RMS=%.0f, bắt đầu stream", rms);
+                voice_started = true;
+                ws_sending    = true;
+
+                // --- Gửi pre-roll trước ---
+                for (int k = 0; k < VAD_PRE_ROLL; k++) {
+                    int idx = (pre_roll_idx + k) % VAD_PRE_ROLL;
+                    int ret = esp_websocket_client_send_bin(
+                        ws_client,
+                        (char *)pre_roll_buf[idx],
+                        VAD_CHUNK * sizeof(int16_t),
+                        pdMS_TO_TICKS(1000)
+                    );
+                    if (ret < 0) {
+                        ESP_LOGE(TAG, "Gửi pre-roll thất bại");
+                        return;
+                    }
+                    total_samples += VAD_CHUNK;
+                }
+
+                // --- Gửi chunk hiện tại ---
+                esp_websocket_client_send_bin(
+                    ws_client,
+                    (char *)chunk,
+                    VAD_CHUNK * sizeof(int16_t),
+                    pdMS_TO_TICKS(1000)
+                );
+                total_samples += VAD_CHUNK;
+            }
+
+        } else {
+            // --- Đang thu giọng: gửi chunk ngay ---
+            total_samples += VAD_CHUNK;
+
+            if (ws_sending) {
+                int ret = esp_websocket_client_send_bin(
+                    ws_client,
+                    (char *)chunk,
+                    VAD_CHUNK * sizeof(int16_t),
+                    pdMS_TO_TICKS(100)
+                );
+                if (ret < 0) {
+                    ESP_LOGE(TAG, "Gửi chunk thất bại, hủy");
+                    return;
+                }
+            }
+
+            // --- Kiểm tra im lặng ---
+            if (rms < VAD_THRESHOLD) {
+                if (++silence_count >= VAD_SILENCE_CHUNKS) {
+                    ESP_LOGI(TAG, "Im lặng %.1fs, kết thúc stream",
+                             VAD_SILENCE_MS / 1000.0f);
+                    break;
+                }
+            } else {
+                silence_count = 0;
+            }
+
+            // --- Giới hạn thời gian tối đa ---
+            if (total_samples >= MAX_SAMPLES) {
+                ESP_LOGW(TAG, "Đạt %ds, dừng stream", MAX_RECORD_SEC);
+                break;
+            }
+        }
+    }
+
+    ESP_LOGI(TAG, "Stream xong: %d samples (%.1fs)",
+             total_samples, (float)total_samples / SAMPLE_RATE);
+
+    if (!ws_sending || total_samples < SAMPLE_RATE / 2) {
+        ESP_LOGW(TAG, "Clip quá ngắn, bỏ qua");
+        return;
+    }
+
+    // --- Gửi END sentinel ---
+    esp_websocket_client_send_text(ws_client, "END", 3, pdMS_TO_TICKS(300));
+    ESP_LOGI(TAG, "Đã gửi END, chờ STT response...");
+
+    // --- Chờ response ---
+    EventBits_t bits = xEventGroupWaitBits(
+        ws_evt_grp, WS_RESPONSE_BIT,
+        pdTRUE, pdTRUE,
+        pdMS_TO_TICKS(10000)
+    );
+
+    if (bits & WS_RESPONSE_BIT) {
+        handle_stt_result();
+    } else {
+        speak_vietnamese("Xin lỗi, tôi không nghe rõ. Bạn có thể nói lại được không?");
+        ESP_LOGW(TAG, "Timeout chờ STT response (10s)");
+    }
+}
 // ================= MAIN TASK =================
 void mic_task(void *pvParameters)
 {
@@ -451,21 +600,17 @@ void mic_task(void *pvParameters)
     }
     
     while (1) {
-        int samples = record_with_vad();
+        mode = ai_cloud_get_mode();
 
-        if (samples > SAMPLE_RATE / 2) {
-            mode = ai_cloud_get_mode();
-            
-            if (mode == MODE_GEMINI_DIRECT) {
-                ESP_LOGI(TAG, "Sending to Gemini: %d samples...", samples);
+        if (mode == MODE_GEMINI_DIRECT) {
+            // Gemini vẫn dùng record-then-send (giữ nguyên)
+            int samples = record_with_vad();
+            if (samples > SAMPLE_RATE / 2) {
                 handle_gemini_response(audio_buf, samples);
-            } else {
-                ESP_LOGI(TAG, "Gửi %d samples qua WebSocket...", samples);
-                send_via_ws(samples);
             }
         } else {
-            ESP_LOGW(TAG, "Clip quá ngắn (%.2fs), bỏ qua.",
-                     (float)samples / SAMPLE_RATE);
+            // WebSocket: stream theo chunk
+            stream_with_vad();
         }
 
         vTaskDelay(pdMS_TO_TICKS(300));
