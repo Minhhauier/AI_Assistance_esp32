@@ -9,6 +9,10 @@
 extern bool unknown_question;
 
 void i2s_init(void);
+void speaker_init_stream(void);
+void speaker_feed_pcm(const uint8_t *data, size_t len);
+void speaker_start_gemini_stream(void);
+void speaker_stop_gemini_stream(void);
 void speak_vietnamese(const char *text);
 void speaker_task(void *pvParameters);
 void response(char *text);

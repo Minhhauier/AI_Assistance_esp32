@@ -5,6 +5,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <freertos/event_groups.h>
+#include <freertos/ringbuf.h>
 #include <esp_event.h>
 #include <esp_log.h>
 #include <esp_http_client.h>
@@ -27,6 +28,18 @@ static const char *TAG = "speaker";
 
 static i2s_chan_handle_t tx_channel = NULL;
 static mp3dec_t s_mp3_decoder;
+
+// Cũ: chưa có ring buffer để phát PCM streaming từ WebSocket event.
+// Mới: ring buffer nhận audio PCM và task chuyên ghi I2S.
+// Cũ: 3 giây @ 16kHz mono 16-bit.
+// #define SPEAKER_RING_BUF_SIZE (16000 * 2 * 3)
+// Mới: 8 giây @ 24kHz mono 16-bit để đỡ tràn khi WS dồn burst.
+#define SPEAKER_RING_BUF_SIZE (24000 * 2 * 8)
+static RingbufHandle_t spk_ring_buf = NULL;
+static TaskHandle_t spk_stream_task_handle = NULL;
+
+static void speaker_stream_task(void *arg);
+static void i2s_set_sample_rate(uint32_t rate);
 
 //buffer download mp3 data
 static uint8_t *mp3_data = NULL;
@@ -92,6 +105,102 @@ void i2s_init(void){
     ESP_ERROR_CHECK(i2s_channel_enable(tx_channel));
     ESP_LOGI(TAG, "I2S OK (BCLK=%d, LRC=%d, DOUT=%d)",
              I2S_BCLK_PIN, I2S_LRC_PIN, I2S_DOUT_PIN);
+}
+
+void speaker_init_stream(void)
+{
+    if (spk_ring_buf == NULL)
+    {
+        spk_ring_buf = xRingbufferCreate(
+            SPEAKER_RING_BUF_SIZE, RINGBUF_TYPE_BYTEBUF);
+    }
+
+    if (spk_ring_buf == NULL)
+    {
+        ESP_LOGE(TAG, "Không tạo được ring buffer cho speaker stream");
+        return;
+    }
+
+    if (spk_stream_task_handle == NULL)
+    {
+        xTaskCreate(speaker_stream_task, "spk_stream", 4096,
+                    NULL, 5, &spk_stream_task_handle);
+        ESP_LOGI(TAG, "Speaker stream task started");
+    }
+}
+
+void speaker_feed_pcm(const uint8_t *data, size_t len)
+{
+    if (!spk_ring_buf || !data || len == 0)
+    {
+        return;
+    }
+
+    BaseType_t ok = xRingbufferSend(spk_ring_buf, data, len, pdMS_TO_TICKS(100));
+    if (ok != pdTRUE)
+    {
+        ESP_LOGW(TAG, "Ring buffer đầy, bỏ %u bytes PCM", (unsigned)len);
+    }
+}
+
+void speaker_start_gemini_stream(void)
+{
+    // Switch I2S sang 24kHz để khớp Gemini output.
+    i2s_set_sample_rate(24000);
+}
+
+void speaker_stop_gemini_stream(void)
+{
+    // Restore về SAMPLE_RATE cho luồng TTS bình thường.
+    i2s_set_sample_rate(SAMPLE_RATE);
+}
+
+static void speaker_stream_task(void *arg)
+{
+    (void)arg;
+
+    while (1)
+    {
+        size_t item_size = 0;
+        uint8_t *item = (uint8_t *)xRingbufferReceive(
+            spk_ring_buf, &item_size, portMAX_DELAY);
+
+        if (item)
+        {
+            size_t bytes_written = 0;
+
+            // Giảm âm lượng PCM stream theo cùng mức AUDIO_VOLUME_PERCENT.
+            if (AUDIO_VOLUME_PERCENT < 100)
+            {
+                size_t sample_count = item_size / sizeof(int16_t);
+                int16_t *samples = (int16_t *)item;
+                for (size_t i = 0; i < sample_count; i++)
+                {
+                    int32_t scaled = ((int32_t)samples[i] * AUDIO_VOLUME_PERCENT) / 100;
+                    if (scaled > INT16_MAX)
+                    {
+                        scaled = INT16_MAX;
+                    }
+                    if (scaled < INT16_MIN)
+                    {
+                        scaled = INT16_MIN;
+                    }
+                    samples[i] = (int16_t)scaled;
+                }
+            }
+
+            esp_err_t err = i2s_channel_write(
+                tx_channel, item, item_size,
+                &bytes_written, pdMS_TO_TICKS(1000));
+
+            if (err != ESP_OK)
+            {
+                ESP_LOGW(TAG, "I2S stream write lỗi: %s", esp_err_to_name(err));
+            }
+
+            vRingbufferReturnItem(spk_ring_buf, item);
+        }
+    }
 }
 
 static uint32_t current_i2s_rate = SAMPLE_RATE;

@@ -4,6 +4,7 @@ idf_component_register(SRCS "speaker.c"
                         esp_http_client
                         esp_driver_i2s
                         nvs_flash
+                        esp_ringbuf
 
                         minimp3
                         config_parameter

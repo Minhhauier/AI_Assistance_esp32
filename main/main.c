@@ -36,6 +36,9 @@ void app_main(void)
     wifi_init();
     printf("wifi đã được khởi tạo.\n");
     i2s_init();
+    // Cũ: chỉ init I2S, chưa init luồng phát PCM streaming.
+    // Mới: init ring buffer + task phát loa cho WS binary audio.
+    speaker_init_stream();
     vTaskDelay(pdMS_TO_TICKS(3000));
 
     // ===== Initialize Gemini AI Cloud =====
