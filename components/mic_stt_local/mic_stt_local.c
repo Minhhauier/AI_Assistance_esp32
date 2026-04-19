@@ -12,7 +12,7 @@
 #include "speaker.h"
 #include "ai_cloud.h"
 // ================= CONFIG =================
-#define WS_URL "ws://10.51.201.28:8000/ws/transcribe"
+#define WS_URL "ws://10.51.201.193:8000/ws/transcribe"
 
 #define SAMPLE_RATE 16000
 #define VAD_CHUNK 1024
@@ -41,28 +41,17 @@ static char response_buf[RESP_BUF_SIZE];
 static void stream_and_wait(int num_samples);
 
 // ================= I2S INIT =================
-static void i2s_mic_init(void)
+static esp_err_t i2s_mic_init(void)
 {
-    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(
-        I2S_NUM_1, I2S_ROLE_MASTER);
-    ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, NULL, &rx_handle));
+    rx_handle = speaker_get_rx_channel();
+    if (rx_handle == NULL)
+    {
+        ESP_LOGE(TAG, "Shared I2S RX channel chưa sẵn sàng");
+        return ESP_FAIL;
+    }
 
-    i2s_std_config_t std_cfg = {
-        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE),
-        .slot_cfg = I2S_STD_MSB_SLOT_DEFAULT_CONFIG(
-            I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO),
-        .gpio_cfg = {
-            .mclk = I2S_GPIO_UNUSED,
-            .bclk = GPIO_NUM_33,
-            .ws = GPIO_NUM_25,
-            .dout = I2S_GPIO_UNUSED,
-            .din = GPIO_NUM_32,
-            .invert_flags = {false, false, false},
-        },
-    };
-    ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_handle, &std_cfg));
-    ESP_ERROR_CHECK(i2s_channel_enable(rx_handle));
-    ESP_LOGI(TAG, "I2S init done");
+    ESP_LOGI(TAG, "I2S mic dùng RX channel shared");
+    return ESP_OK;
 }
 static void handle_stt_result(void);
 // ================= WEBSOCKET =================
@@ -747,7 +736,11 @@ void mic_task(void *pvParameters)
              (int)(MAX_SAMPLES * sizeof(int16_t) / 1024));
     ESP_LOGI(TAG, "Max record time: %ds", MAX_RECORD_SEC);
 
-    i2s_mic_init();
+    if (i2s_mic_init() != ESP_OK)
+    {
+        vTaskDelete(NULL);
+        return;
+    }
     vTaskDelay(pdMS_TO_TICKS(1000)); // Đợi I2S ổn định
 
     ai_mode_t mode = ai_cloud_get_mode();

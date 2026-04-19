@@ -27,6 +27,7 @@
 static const char *TAG = "speaker";
 
 static i2s_chan_handle_t tx_channel = NULL;
+static i2s_chan_handle_t rx_channel = NULL;
 static mp3dec_t s_mp3_decoder;
 
 // Cũ: chưa có ring buffer để phát PCM streaming từ WebSocket event.
@@ -78,13 +79,18 @@ static const char *const agree_kw[] = {
 };
 // I2S protocol
 void i2s_init(void){
+    if (tx_channel != NULL && rx_channel != NULL) {
+        ESP_LOGI(TAG, "I2S shared channels already initialized");
+        return;
+    }
+
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_PORT, I2S_ROLE_MASTER);
     chan_cfg.auto_clear = true;
     chan_cfg.dma_desc_num = I2S_DMA_DESC_NUM;
     chan_cfg.dma_frame_num = I2S_DMA_FRAME_NUM;
-    ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_channel, NULL));
+    ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_channel, &rx_channel));
 
-    i2s_std_config_t std_cfg = {
+    i2s_std_config_t tx_std_cfg = {
         .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE),
         .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT,
                                                         I2S_SLOT_MODE_STEREO),
@@ -101,10 +107,36 @@ void i2s_init(void){
             },
         },
     };
-    ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_channel, &std_cfg));
+    ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_channel, &tx_std_cfg));
+
+    i2s_std_config_t rx_std_cfg = {
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE),
+        .slot_cfg = I2S_STD_MSB_SLOT_DEFAULT_CONFIG(
+            I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO),
+        .gpio_cfg = {
+            .mclk = I2S_GPIO_UNUSED,
+            .bclk = I2S_BCLK_PIN,
+            .ws = I2S_LRC_PIN,
+            .dout = I2S_GPIO_UNUSED,
+            .din = I2S_DIN_PIN,
+            .invert_flags = {
+                .mclk_inv = false,
+                .bclk_inv = false,
+                .ws_inv = false,
+            },
+        },
+    };
+    ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_channel, &rx_std_cfg));
+
     ESP_ERROR_CHECK(i2s_channel_enable(tx_channel));
-    ESP_LOGI(TAG, "I2S OK (BCLK=%d, LRC=%d, DOUT=%d)",
-             I2S_BCLK_PIN, I2S_LRC_PIN, I2S_DOUT_PIN);
+    ESP_ERROR_CHECK(i2s_channel_enable(rx_channel));
+    ESP_LOGI(TAG, "I2S shared OK (BCLK=%d, LRC=%d, DOUT=%d, DIN=%d)",
+             I2S_BCLK_PIN, I2S_LRC_PIN, I2S_DOUT_PIN, I2S_DIN_PIN);
+}
+
+i2s_chan_handle_t speaker_get_rx_channel(void)
+{
+    return rx_channel;
 }
 
 void speaker_init_stream(void)
@@ -206,15 +238,40 @@ static void speaker_stream_task(void *arg)
 static uint32_t current_i2s_rate = SAMPLE_RATE;
 static void i2s_set_sample_rate(uint32_t rate) {
     if (rate == current_i2s_rate || rate == 0) return;
-    
-    i2s_channel_disable(tx_channel);
-    
+
+    // Shared controller: phải disable cả TX và RX trước khi đổi clock,
+    // vì clock được share giữa hai channel trên cùng controller.
+    esp_err_t err;
+    err = i2s_channel_disable(tx_channel);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Disable TX thất bại: %s", esp_err_to_name(err));
+        return;
+    }
+    err = i2s_channel_disable(rx_channel);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Disable RX thất bại: %s", esp_err_to_name(err));
+        // Re-enable TX để không bị treo
+        i2s_channel_enable(tx_channel);
+        return;
+    }
+
     i2s_std_clk_config_t clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(rate);
-    i2s_channel_reconfig_std_clock(tx_channel, &clk_cfg);
-    
-    i2s_channel_enable(tx_channel);
+    // Clock TX và RX dùng chung — chỉ cần reconfig một phía là đủ.
+    err = i2s_channel_reconfig_std_clock(tx_channel, &clk_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Reconfig clock thất bại: %s", esp_err_to_name(err));
+    }
+
+    err = i2s_channel_enable(tx_channel);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Enable TX thất bại: %s", esp_err_to_name(err));
+    }
+    err = i2s_channel_enable(rx_channel);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Enable RX thất bại: %s", esp_err_to_name(err));
+    }
+
     current_i2s_rate = rate;
-    
     ESP_LOGI(TAG, "I2S rate → %d Hz", (int)rate);
 }
 
@@ -419,7 +476,9 @@ static void play_mp3_data(const uint8_t *data, size_t len)
     // Đệm im lặng ngắn sau câu để tránh pop ở điểm kết thúc.
     i2s_write_silence_samples(AUDIO_POST_SILENCE_SAMPLES);
 
-    // Tạm tắt tail ramp/silence cuối câu để tránh kẹt TX.
+    // Restore về 16kHz cho mic sau khi phát xong, tránh shared clock bị lệch.
+    i2s_set_sample_rate(SAMPLE_RATE);
+
     ESP_LOGI(TAG, "Phát xong! (%d frames)", frame_count);
 }
           
