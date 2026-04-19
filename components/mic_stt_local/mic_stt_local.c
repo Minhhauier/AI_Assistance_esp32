@@ -17,6 +17,7 @@
 #define WS_URL                  "ws://10.51.201.193:8000/ws/transcribe"
 
 #define MIC_SAMPLE_RATE         16000
+#define SAMPLE_RATE             MIC_SAMPLE_RATE
 
 // --- I2S MIC (INMP441) - Dùng I2S_NUM_1 riêng ---
 #define I2S_MIC_PORT            I2S_NUM_1
@@ -215,36 +216,9 @@ static void ws_event_handler(void *arg,
             response_buf[copy] = '\0';
 
             ESP_LOGI(TAG, "WS recv: %s", response_buf);
-
-            // Kiểm tra response từ server Python (có "status": "ok" hoặc "text")
-            if (strstr(response_buf, "\"status\"") && strstr(response_buf, "\"text\"")) {
-                ESP_LOGI(TAG, "Nhận response từ server");
-                rate_switched = false;
-                speaker_stop_gemini_stream();
-
-                // Parse và phát TTS
-                handle_stt_result();
-
-                xEventGroupSetBits(ws_evt_grp, WS_RESPONSE_BIT);
-            }
-            // Fallback: check turn_complete (nếu dùng Gemini Live API trực tiếp)
-            else if (strstr(response_buf, "turn_complete")) {
-                bool no_model_audio =
-                    strstr(response_buf, "\"no_model_audio\":true")  != NULL ||
-                    strstr(response_buf, "\"no_model_audio\": true") != NULL;
-
-                ESP_LOGI(TAG, "Gemini nói xong");
-                rate_switched = false;
-                speaker_stop_gemini_stream();
-
-                if (no_model_audio) {
-                    ESP_LOGW(TAG, "Server: không có audio Gemini → TTS local");
-                    speak_vietnamese(
-                        "Xin lỗi, mình không nghe rõ. Bạn nói lại giúp mình nhé.");
-                }
-
-                xEventGroupSetBits(ws_evt_grp, WS_RESPONSE_BIT);
-            }
+            rate_switched = false;
+            speaker_stop_gemini_stream();
+            xEventGroupSetBits(ws_evt_grp, WS_RESPONSE_BIT);
         }
         break;
 
@@ -390,7 +364,7 @@ static void stream_with_vad(void)
                 ret = i2s_channel_read(rx_handle, &raw, sizeof(raw),
                                        &bytes_read, portMAX_DELAY);
             } while (ret != ESP_OK || bytes_read != sizeof(raw));
-            chunk[i] = (int16_t)(raw >> 14) * 2;
+            chunk[i] = (int16_t)(raw >> INMP441_SHIFT) * INMP441_GAIN;
         }
 
         float rms = calc_rms(chunk, VAD_CHUNK);
@@ -514,7 +488,7 @@ void mic_task(void *pvParameters)
     }
 
     // Đợi I2S ổn định
-    vTaskDelay(pdMS_TO_TICKS(500));
+    vTaskDelay(pdMS_TO_TICKS(1000));
 
     ai_mode_t mode = ai_cloud_get_mode();
     if (mode == MODE_GEMINI_DIRECT) {
@@ -537,6 +511,6 @@ void mic_task(void *pvParameters)
         }
 
         // Khoảng nghỉ ngắn giữa các vòng để tránh busy-loop
-        vTaskDelay(pdMS_TO_TICKS(50));
+        vTaskDelay(pdMS_TO_TICKS(300));
     }
 }
