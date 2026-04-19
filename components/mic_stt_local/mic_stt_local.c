@@ -11,28 +11,32 @@
 
 #include "speaker.h"
 #include "ai_cloud.h"
+#include "config_parameter.h"
 
 // ================= CONFIG =================
 #define WS_URL                  "ws://10.51.201.193:8000/ws/transcribe"
 
-#define SAMPLE_RATE             16000
+#define MIC_SAMPLE_RATE         16000
+
+// --- I2S MIC (INMP441) - Dùng I2S_NUM_1 riêng ---
+#define I2S_MIC_PORT            I2S_NUM_1
+#define I2S_MIC_BCLK_PIN        GPIO_NUM_18   // BCLK riêng cho mic
+#define I2S_MIC_WS_PIN          GPIO_NUM_8   // WS riêng cho mic
+#define I2S_MIC_DIN_PIN         GPIO_NUM_12   // DIN từ INMP441
 
 // --- VAD ---
-// INMP441: 24-bit data trong 32-bit frame, MSB-justified → shift 8 bit.
-// RMS trên int16_t range [-32768, 32767].
-// Ngưỡng 800 ≈ ~2.4% full-scale, phù hợp môi trường bình thường.
-// Tăng nếu nhiều noise, giảm nếu mic yếu.
-#define VAD_CHUNK               512                 // samples mỗi lần đọc (nhỏ hơn → phản hồi nhanh hơn)
-#define VAD_THRESHOLD           800                 // RMS ngưỡng giọng nói
-#define VAD_SILENCE_MS          700                 // im lặng bao lâu thì cắt (ms)
-#define VAD_SILENCE_CHUNKS      (VAD_SILENCE_MS * SAMPLE_RATE / 1000 / VAD_CHUNK)
+// Tham số đã test hoạt động tốt
+#define VAD_CHUNK               1024                // samples mỗi lần đọc
+#define VAD_THRESHOLD           700                 // RMS ngưỡng giọng nói
+#define VAD_SILENCE_MS          1500                // im lặng bao lâu thì cắt (ms)
+#define VAD_SILENCE_CHUNKS      (VAD_SILENCE_MS * MIC_SAMPLE_RATE / 1000 / VAD_CHUNK)
 #define VAD_PRE_ROLL            20                  // số chunk lưu trước khi phát hiện giọng
 #define MAX_RECORD_SEC          5
-#define MAX_SAMPLES             (SAMPLE_RATE * MAX_RECORD_SEC)
+#define MAX_SAMPLES             (MIC_SAMPLE_RATE * MAX_RECORD_SEC)
 
-// INMP441: 24-bit data, left-justified trong 32-bit slot
-// Cách đọc đúng: shift phải 8 bit để lấy 24 bit cao, rồi cast int16_t lấy 16 bit cao
-#define INMP441_SHIFT           8
+// INMP441: shift 14 bit rồi nhân 2 (đã test hoạt động)
+#define INMP441_SHIFT           14
+#define INMP441_GAIN            2
 
 #define SEND_CHUNK              (1024 * 8)
 #define RESP_BUF_SIZE           2048
@@ -60,20 +64,49 @@ static void stream_and_wait(int num_samples);
 static void handle_stt_result(void);
 
 // ================= I2S INIT =================
+// Khởi tạo I2S riêng cho INMP441 trên I2S_NUM_1
 static esp_err_t i2s_mic_init(void)
 {
-    rx_handle = speaker_get_rx_channel();
-    if (rx_handle == NULL) {
-        ESP_LOGE(TAG, "Shared I2S RX channel chưa sẵn sàng");
-        return ESP_FAIL;
+    // Tạo RX channel riêng cho mic trên I2S_NUM_1
+    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_MIC_PORT, I2S_ROLE_MASTER);
+    chan_cfg.auto_clear = true;
+
+    esp_err_t ret = i2s_new_channel(&chan_cfg, NULL, &rx_handle);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Không tạo được I2S RX channel: %s", esp_err_to_name(ret));
+        return ret;
     }
 
-    // Đảm bảo channel đang ở trạng thái enable.
-    // speaker_get_rx_channel() nên trả về channel đã enable.
-    // Nếu speaker.c chưa enable RX, bỏ comment dòng dưới:
-    // i2s_channel_enable(rx_handle);
+    i2s_std_config_t std_cfg = {
+        .clk_cfg  = I2S_STD_CLK_DEFAULT_CONFIG(MIC_SAMPLE_RATE),
+        .slot_cfg = I2S_STD_MSB_SLOT_DEFAULT_CONFIG(
+            I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO
+        ),
+        .gpio_cfg = {
+            .mclk = I2S_GPIO_UNUSED,
+            .bclk = I2S_MIC_BCLK_PIN,
+            .ws   = I2S_MIC_WS_PIN,
+            .dout = I2S_GPIO_UNUSED,
+            .din  = I2S_MIC_DIN_PIN,
+            .invert_flags = { false, false, false },
+        },
+    };
 
-    ESP_LOGI(TAG, "I2S mic dùng RX channel shared (INMP441, shift=%d)", INMP441_SHIFT);
+    ret = i2s_channel_init_std_mode(rx_handle, &std_cfg);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Không init được I2S std mode: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    ret = i2s_channel_enable(rx_handle);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Không enable được I2S RX: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    ESP_LOGI(TAG, "I2S MIC init OK (port=%d, BCLK=%d, WS=%d, DIN=%d)",
+             I2S_MIC_PORT, I2S_MIC_BCLK_PIN, I2S_MIC_WS_PIN, I2S_MIC_DIN_PIN);
+
     return ESP_OK;
 }
 
@@ -83,8 +116,7 @@ static float calc_rms(const int16_t *buf, int len)
     if (len == 0) return 0.0f;
     float sum = 0.0f;
     for (int i = 0; i < len; i++) {
-        float s = (float)buf[i];
-        sum += s * s;
+        sum += (float)buf[i] * buf[i];
     }
     return sqrtf(sum / (float)len);
 }
@@ -176,13 +208,27 @@ static void ws_event_handler(void *arg,
             speaker_feed_pcm((const uint8_t *)data->data_ptr, data->data_len);
         }
         else if (data->op_code == 0x01 && data->data_len > 0) {
-            // Text frame = control message
+            // Text frame = JSON response từ server
             int copy = (data->data_len < RESP_BUF_SIZE - 1)
                        ? data->data_len : RESP_BUF_SIZE - 1;
             memcpy(response_buf, data->data_ptr, copy);
             response_buf[copy] = '\0';
 
-            if (strstr(response_buf, "turn_complete")) {
+            ESP_LOGI(TAG, "WS recv: %s", response_buf);
+
+            // Kiểm tra response từ server Python (có "status": "ok" hoặc "text")
+            if (strstr(response_buf, "\"status\"") && strstr(response_buf, "\"text\"")) {
+                ESP_LOGI(TAG, "Nhận response từ server");
+                rate_switched = false;
+                speaker_stop_gemini_stream();
+
+                // Parse và phát TTS
+                handle_stt_result();
+
+                xEventGroupSetBits(ws_evt_grp, WS_RESPONSE_BIT);
+            }
+            // Fallback: check turn_complete (nếu dùng Gemini Live API trực tiếp)
+            else if (strstr(response_buf, "turn_complete")) {
                 bool no_model_audio =
                     strstr(response_buf, "\"no_model_audio\":true")  != NULL ||
                     strstr(response_buf, "\"no_model_audio\": true") != NULL;
@@ -240,40 +286,31 @@ static void ws_init(void)
     }
 }
 
-// ================= ĐỌC 1 SAMPLE TỪ INMP441 =================
-// INMP441 xuất 24-bit âm thanh, left-justified trong 32-bit I2S frame.
-// Dữ liệu nằm ở bit [31:8] → shift phải 8 để ra int24 → cast int16_t lấy 16 MSB.
-static inline bool read_one_sample(int16_t *out)
-{
-    int32_t raw = 0;
-    size_t  bytes_read = 0;
-
-    esp_err_t ret = i2s_channel_read(rx_handle, &raw, sizeof(raw),
-                                     &bytes_read, pdMS_TO_TICKS(100));
-    if (ret != ESP_OK || bytes_read != sizeof(raw)) {
-        *out = 0;
-        return false;
-    }
-
-    // INMP441: 24-bit MSB-justified → shift 8 lấy int24, rồi lấy 16 MSB
-    *out = (int16_t)(raw >> INMP441_SHIFT);
-    return true;
-}
-
 // ================= ĐỌC 1 CHUNK =================
-// Trả về số sample thực sự đọc được (thường == chunk_size).
+// Đọc trực tiếp như bản hoạt động - dùng portMAX_DELAY và retry
+static int debug_raw_count = 0;
+
 static int read_chunk(int16_t *chunk, int chunk_size)
 {
-    int count = 0;
+    int32_t raw;
+    size_t bytes_read;
+
     for (int i = 0; i < chunk_size; i++) {
-        int16_t s;
-        if (read_one_sample(&s)) {
-            chunk[count++] = s;
-        } else {
-            chunk[count++] = 0; // giữ đúng kích thước chunk
+        esp_err_t ret;
+        do {
+            ret = i2s_channel_read(rx_handle, &raw, sizeof(raw),
+                                   &bytes_read, portMAX_DELAY);
+        } while (ret != ESP_OK || bytes_read != sizeof(raw));
+
+        chunk[i] = (int16_t)(raw >> INMP441_SHIFT) * INMP441_GAIN;
+
+        // Debug: in raw value mỗi 5000 sample
+        if (++debug_raw_count >= 5000) {
+            ESP_LOGI(TAG, "raw=0x%08lX, sample=%d", (unsigned long)raw, chunk[i]);
+            debug_raw_count = 0;
         }
     }
-    return count;
+    return chunk_size;
 }
 
 // ================= PARSE & HIỂN THỊ =================
@@ -329,30 +366,37 @@ static void stream_and_wait(int num_samples)
 // Đọc mic liên tục, phát hiện giọng nói qua RMS, gửi thẳng lên WebSocket.
 static void stream_with_vad(void)
 {
-    // Pre-roll buffer: lưu các chunk trước khi phát hiện giọng
     static int16_t pre_roll_buf[VAD_PRE_ROLL][VAD_CHUNK];
-    int     pre_roll_idx  = 0;
+    int   pre_roll_idx = 0;
     int16_t chunk[VAD_CHUNK];
+    int32_t raw;
+    size_t  bytes_read;
 
-    bool voice_started = false;
-    int  silence_count = 0;
-    int  total_samples = 0;
-    bool ws_sending    = false;
+    bool voice_started  = false;
+    int  silence_count  = 0;
+    int  total_samples  = 0;
+    bool ws_sending     = false;   // đã bắt đầu gửi chưa
 
+    ESP_LOGI(TAG, "Chờ giọng nói (streaming)...");
+
+    // Xóa response bit cũ
     xEventGroupClearBits(ws_evt_grp, WS_RESPONSE_BIT);
-    ESP_LOGI(TAG, "Chờ giọng nói (streaming, INMP441)...");
 
     while (1) {
-        // --- Đọc 1 chunk ---
-        read_chunk(chunk, VAD_CHUNK);
+        // --- Đọc 1 chunk từ I2S ---
+        for (int i = 0; i < VAD_CHUNK; i++) {
+            esp_err_t ret;
+            do {
+                ret = i2s_channel_read(rx_handle, &raw, sizeof(raw),
+                                       &bytes_read, portMAX_DELAY);
+            } while (ret != ESP_OK || bytes_read != sizeof(raw));
+            chunk[i] = (int16_t)(raw >> 14) * 2;
+        }
 
         float rms = calc_rms(chunk, VAD_CHUNK);
 
-        // Debug: bỏ comment dòng dưới nếu cần kiểm tra RMS thực tế
-        // ESP_LOGI(TAG, "RMS=%.1f", rms);
-
         if (!voice_started) {
-            // Lưu vào vòng pre-roll
+            // --- Chưa có giọng: lưu pre-roll ---
             memcpy(pre_roll_buf[pre_roll_idx], chunk, VAD_CHUNK * sizeof(int16_t));
             pre_roll_idx = (pre_roll_idx + 1) % VAD_PRE_ROLL;
 
@@ -360,7 +404,7 @@ static void stream_with_vad(void)
                 // Kiểm tra WS còn kết nối không
                 EventBits_t bits = xEventGroupGetBits(ws_evt_grp);
                 if (!(bits & WS_CONNECTED_BIT)) {
-                    ESP_LOGW(TAG, "WS mất kết nối, bỏ qua");
+                    ESP_LOGW(TAG, "WS chưa kết nối, bỏ qua");
                     return;
                 }
 
@@ -368,32 +412,34 @@ static void stream_with_vad(void)
                 voice_started = true;
                 ws_sending    = true;
 
-                // Gửi pre-roll
+                // --- Gửi pre-roll trước ---
                 for (int k = 0; k < VAD_PRE_ROLL; k++) {
                     int idx = (pre_roll_idx + k) % VAD_PRE_ROLL;
                     int ret = esp_websocket_client_send_bin(
                         ws_client,
                         (char *)pre_roll_buf[idx],
                         VAD_CHUNK * sizeof(int16_t),
-                        pdMS_TO_TICKS(1000));
+                        pdMS_TO_TICKS(1000)
+                    );
                     if (ret < 0) {
-                        ESP_LOGE(TAG, "Gửi pre-roll thất bại (chunk %d)", k);
+                        ESP_LOGE(TAG, "Gửi pre-roll thất bại");
                         return;
                     }
                     total_samples += VAD_CHUNK;
                 }
 
-                // Gửi chunk hiện tại
+                // --- Gửi chunk hiện tại ---
                 esp_websocket_client_send_bin(
                     ws_client,
                     (char *)chunk,
                     VAD_CHUNK * sizeof(int16_t),
-                    pdMS_TO_TICKS(1000));
+                    pdMS_TO_TICKS(1000)
+                );
                 total_samples += VAD_CHUNK;
             }
-        }
-        else {
-            // Đang thu giọng → gửi ngay
+
+        } else {
+            // --- Đang thu giọng: gửi chunk ngay ---
             total_samples += VAD_CHUNK;
 
             if (ws_sending) {
@@ -401,14 +447,15 @@ static void stream_with_vad(void)
                     ws_client,
                     (char *)chunk,
                     VAD_CHUNK * sizeof(int16_t),
-                    pdMS_TO_TICKS(1000));
+                    pdMS_TO_TICKS(100)
+                );
                 if (ret < 0) {
-                    ESP_LOGE(TAG, "Gửi chunk thất bại, hủy stream");
+                    ESP_LOGE(TAG, "Gửi chunk thất bại, hủy");
                     return;
                 }
             }
 
-            // Kiểm tra im lặng
+            // --- Kiểm tra im lặng ---
             if (rms < VAD_THRESHOLD) {
                 if (++silence_count >= VAD_SILENCE_CHUNKS) {
                     ESP_LOGI(TAG, "Im lặng %.1fs, kết thúc stream",
@@ -419,9 +466,9 @@ static void stream_with_vad(void)
                 silence_count = 0;
             }
 
-            // Giới hạn thời gian tối đa
+            // --- Giới hạn thời gian tối đa ---
             if (total_samples >= MAX_SAMPLES) {
-                ESP_LOGW(TAG, "Đạt giới hạn %ds, dừng stream", MAX_RECORD_SEC);
+                ESP_LOGW(TAG, "Đạt %ds, dừng stream", MAX_RECORD_SEC);
                 break;
             }
         }
@@ -430,13 +477,28 @@ static void stream_with_vad(void)
     ESP_LOGI(TAG, "Stream xong: %d samples (%.1fs)",
              total_samples, (float)total_samples / SAMPLE_RATE);
 
-    // Clip quá ngắn (<0.5s) → bỏ qua
     if (!ws_sending || total_samples < SAMPLE_RATE / 2) {
         ESP_LOGW(TAG, "Clip quá ngắn, bỏ qua");
         return;
     }
 
-    stream_and_wait(total_samples);
+    // --- Gửi END sentinel ---
+    esp_websocket_client_send_text(ws_client, "END", 3, pdMS_TO_TICKS(300));
+    ESP_LOGI(TAG, "Đã gửi END, chờ STT response...");
+
+    // --- Chờ response ---
+    EventBits_t bits = xEventGroupWaitBits(
+        ws_evt_grp, WS_RESPONSE_BIT,
+        pdTRUE, pdTRUE,
+        pdMS_TO_TICKS(10000)
+    );
+
+    if (bits & WS_RESPONSE_BIT) {
+        handle_stt_result();
+    } else {
+        speak_vietnamese("Xin lỗi, tôi không nghe rõ. Bạn có thể nói lại được không?");
+        ESP_LOGW(TAG, "Timeout chờ STT response (10s)");
+    }
 }
 
 // ================= MAIN TASK =================
