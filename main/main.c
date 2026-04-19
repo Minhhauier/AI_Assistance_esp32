@@ -12,6 +12,7 @@
 #include "config_parameter.h"
 #include "mic_stt_local.h"
 #include "ai_cloud.h"
+#include "oled_eyes.h"
 
 static const char *TAG = "main";
 
@@ -54,6 +55,7 @@ void app_main(void)
         ESP_LOGE(TAG, "Failed to initialize ai_cloud!");
     }
 
+    oled_eyes_init();
     xTaskCreate(speaker_task, "test_audio_task", 1024*24, NULL, 5, NULL);
     xTaskCreate(mic_task, "mic_task", 1024*24, NULL, 5, NULL);
     

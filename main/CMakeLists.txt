@@ -14,4 +14,5 @@ idf_component_register(
         cache_manager
         config_parameter
         mic_stt_local
+        oled_eyes
 )

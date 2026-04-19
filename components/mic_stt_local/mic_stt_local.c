@@ -12,6 +12,7 @@
 #include "speaker.h"
 #include "ai_cloud.h"
 #include "config_parameter.h"
+#include "oled_eyes.h"
 
 // ================= CONFIG =================
 #define WS_URL                  "ws://10.51.201.193:8000/ws/transcribe"
@@ -83,6 +84,7 @@ static esp_err_t i2s_mic_init(void)
         .slot_cfg = I2S_STD_MSB_SLOT_DEFAULT_CONFIG(
             I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO
         ),
+        .slot_cfg.slot_mask = I2S_STD_SLOT_LEFT,  // Chỉ đọc LEFT channel
         .gpio_cfg = {
             .mclk = I2S_GPIO_UNUSED,
             .bclk = I2S_MIC_BCLK_PIN,
@@ -309,7 +311,9 @@ static void handle_stt_result(void)
 
     json_unescape_inplace(p);
     ESP_LOGI(TAG, ">>> STT: %s", p);
+    oled_eyes_set_state(EYES_SPEAKING);
     speak_vietnamese(p);
+    oled_eyes_set_state(EYES_IDLE);
 }
 
 // ================= STREAM AND WAIT =================
@@ -385,6 +389,7 @@ static void stream_with_vad(void)
                 ESP_LOGI(TAG, "Phát hiện giọng! RMS=%.0f, bắt đầu stream", rms);
                 voice_started = true;
                 ws_sending    = true;
+                oled_eyes_set_state(EYES_LISTENING);
 
                 // --- Gửi pre-roll trước ---
                 for (int k = 0; k < VAD_PRE_ROLL; k++) {
@@ -470,7 +475,9 @@ static void stream_with_vad(void)
     if (bits & WS_RESPONSE_BIT) {
         handle_stt_result();
     } else {
+        oled_eyes_set_state(EYES_SAD);
         speak_vietnamese("Xin lỗi, tôi không nghe rõ. Bạn có thể nói lại được không?");
+        oled_eyes_set_state(EYES_IDLE);
         ESP_LOGW(TAG, "Timeout chờ STT response (10s)");
     }
 }

@@ -6,5 +6,6 @@ idf_component_register(SRCS "mic_stt_local.c"
                         esp_driver_i2s
                         speaker
                         esp_ringbuf
-                        ai_cloud)
+                        ai_cloud
+                        oled_eyes)
                     
